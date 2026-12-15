@@ -16,6 +16,7 @@ meow mrrp mreow mrow :3 a terminal music player with cover art, cava bars, and w
 - `make` — mreow, for the simple build
 - `meson` and `ninja` — mrow, for the fancy build
 - `pkgconf` / `pkg-config` — :3, helps meson find zlib
+- `zlib-static` — meow, for static builds on arch
 
 ## build with make (meow)
 
@@ -28,6 +29,19 @@ install it with:
 
 ```sh
 make install
+```
+
+## build statically with make (meow)
+
+```sh
+make static
+./playtui
+```
+
+install the static build with:
+
+```sh
+doas make static install
 ```
 
 ## build with meson + ninja (mrrp)
@@ -44,12 +58,25 @@ install it with:
 (cd build && meson install)
 ```
 
+build it statically instead with:
+
+```sh
+meson setup build -Dstatic=true
+(cd build && meson compile)
+```
+
 ## arch linux package (mrow)
 
 the pkgbuild uses meson + ninja, meow:
 
 ```sh
 makepkg -si
+```
+
+build the static package instead with:
+
+```sh
+playtui_static=1 makepkg -si
 ```
 
 ## license (mrow)

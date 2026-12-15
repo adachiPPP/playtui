@@ -7,14 +7,20 @@ BINDIR ?= $(PREFIX)/bin
 TARGET = playtui
 SRC = playtui.c
 
-.PHONY: all install uninstall clean
+.PHONY: all static install static-install uninstall clean
 
 all: $(TARGET)
 
 $(TARGET): $(SRC)
 	$(CC) $(CFLAGS) -o $(TARGET) $(SRC) $(LDLIBS)
 
+static:
+	$(CC) $(CFLAGS) -static -o $(TARGET) $(SRC) $(LDLIBS)
+
 install: $(TARGET)
+	install -Dm755 $(TARGET) "$(DESTDIR)$(BINDIR)/$(TARGET)"
+
+static-install: static
 	install -Dm755 $(TARGET) "$(DESTDIR)$(BINDIR)/$(TARGET)"
 
 uninstall:

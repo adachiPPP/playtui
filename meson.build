@@ -11,10 +11,16 @@ cc = meson.get_compiler('c')
 
 m_dep = cc.find_library('m', required: false)
 threads_dep = dependency('threads')
-zlib_dep = dependency('zlib')
+zlib_dep = dependency('zlib', static: get_option('static'))
+
+link_args = []
+if get_option('static')
+  link_args += '-static'
+endif
 
 executable('playtui', 'playtui.c',
   dependencies: [m_dep, threads_dep, zlib_dep],
+  link_args: link_args,
   install: true)
 
 install_data(['LICENSE', 'NOTICE'],
