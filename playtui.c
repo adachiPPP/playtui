@@ -1160,6 +1160,140 @@ static int parse_krc_words(const char *krc, size_t len, krc_word_t *out, int max
     return count;
 }
 
+static void krc_line_add_token(lyric_line_t *ll, const char *s, const char *end, double ts) {
+    size_t tlen = strlen(ll->text);
+    const char *p = s;
+    while (p < end) {
+        unsigned char c = (unsigned char)*p;
+        if (isspace(c)) {
+            if (tlen > 0 && ll->text[tlen - 1] != ' ' && tlen + 1 < MAX_LYRIC_LEN) {
+                ll->text[tlen++] = ' ';
+                ll->text[tlen] = '\0';
+            }
+            p++;
+            continue;
+        }
+        const char *we = p;
+        while (we < end && !isspace((unsigned char)*we)) we++;
+        if (ll->word_count < MAX_WORDS_PER_LINE) {
+            lyric_word_t *w = &ll->words[ll->word_count];
+            size_t wl = (size_t)(we - p);
+            if (wl > sizeof(w->text) - 1) wl = sizeof(w->text) - 1;
+            memcpy(w->text, p, wl);
+            w->text[wl] = '\0';
+            w->start_sec = ts;
+            w->space_before = (ll->word_count > 0);
+            ll->word_count++;
+            size_t room = MAX_LYRIC_LEN - 1 - tlen;
+            size_t copy = (size_t)(we - p);
+            if (copy > room) copy = room;
+            memcpy(ll->text + tlen, p, copy);
+            tlen += copy;
+            ll->text[tlen] = '\0';
+        }
+        p = we;
+    }
+}
+
+static int krc_line_is_metadata(const lyric_line_t *ll) {
+    static const char *markers[] = {
+        "作词", "作曲", "编曲", "制作", "出品", "监制", "混音", "母带",
+        "吉他", "录音", "和声", "统筹", "发行", "演唱", "原唱", "词：", "曲：",
+        "改编", "改唱", "英语版", "翻译",
+        "kugou", "酷狗", "歌词", "lyrics", "arranger", "composer", "producer",
+        NULL
+    };
+    char low[MAX_LYRIC_LEN];
+    size_t j = 0;
+    for (const char *p = ll->text; *p && j + 1 < sizeof(low); p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c >= 'A' && c <= 'Z') low[j++] = (char)(c - 'A' + 'a');
+        else low[j++] = (char)c;
+    }
+    low[j] = '\0';
+    for (int i = 0; markers[i]; i++) {
+        if (strstr(low, markers[i])) return 1;
+    }
+    if (ll->word_count >= 8) {
+        int short_words = 0;
+        for (int w = 0; w < ll->word_count; w++) {
+            if (strlen(ll->words[w].text) <= 1) short_words++;
+        }
+        if (short_words * 3 >= ll->word_count * 2) return 1;
+    }
+    return 0;
+}
+
+static int parse_krc_lines(const char *krc, size_t len, lyric_line_t *lines, int max_lines) {
+    int count = 0;
+    const char *p = krc;
+    const char *buf_end = krc + len;
+    while (p < buf_end && count < max_lines) {
+        const char *nl = memchr(p, '\n', (size_t)(buf_end - p));
+        const char *line_end = nl ? nl : buf_end;
+        if (line_end > p && line_end[-1] == '\r') line_end--;
+        if (line_end - p > 4 && p[0] == '[') {
+            const char *q = p + 1;
+            long long start_ms = 0;
+            int digits = 0;
+            while (q < line_end && *q >= '0' && *q <= '9') {
+                start_ms = start_ms * 10 + (*q - '0');
+                q++;
+                digits++;
+            }
+            long long dur_ms = 0;
+            if (digits > 0 && q < line_end && *q == ',') {
+                q++;
+                while (q < line_end && *q >= '0' && *q <= '9') {
+                    dur_ms = dur_ms * 10 + (*q - '0');
+                    q++;
+                }
+                if (q < line_end && *q == ']') {
+                    q++;
+                    lyric_line_t *ll = &lines[count];
+                    memset(ll, 0, sizeof(*ll));
+                    ll->time_sec = (double)start_ms / 1000.0;
+                    ll->end_sec = (double)(start_ms + dur_ms) / 1000.0;
+                    while (q < line_end) {
+                        const char *lt = memchr(q, '<', (size_t)(line_end - q));
+                        if (!lt) break;
+                        q = lt + 1;
+                        long long off_ms = 0;
+                        int od = 0;
+                        while (q < line_end && *q >= '0' && *q <= '9') {
+                            off_ms = off_ms * 10 + (*q - '0');
+                            q++;
+                            od++;
+                        }
+                        if (od == 0) continue;
+                        const char *gt = memchr(q, '>', (size_t)(line_end - q));
+                        if (!gt) break;
+                        const char *text_start = gt + 1;
+                        const char *next = memchr(text_start, '<', (size_t)(line_end - text_start));
+                        if (!next) next = line_end;
+                        double ts = ((double)start_ms + (double)off_ms) / 1000.0;
+                        if (ts < ll->time_sec) ts = ll->time_sec;
+                        if (ll->end_sec > ll->time_sec && ts > ll->end_sec) ts = ll->end_sec;
+                        krc_line_add_token(ll, text_start, next, ts);
+                        q = next;
+                    }
+                    size_t tlen = strlen(ll->text);
+                    while (tlen > 0 && ll->text[tlen - 1] == ' ') ll->text[--tlen] = '\0';
+                    double prev = -1.0;
+                    for (int w = 0; w < ll->word_count; w++) {
+                        if (ll->words[w].start_sec < prev) ll->words[w].start_sec = prev;
+                        prev = ll->words[w].start_sec;
+                    }
+                    if (ll->text[0] && !krc_line_is_metadata(ll)) count++;
+                }
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return count;
+}
+
 static int base64_decode(const char *in, unsigned char *out, size_t out_cap, size_t *out_len) {
     uint32_t buf = 0;
     int bits = 0;
@@ -1233,7 +1367,9 @@ static int extract_json_number(const char *json, const char *key, long long *out
 }
 
 static int fetch_kugou_krc(const char *title, const char *artist, double track_len,
-                           krc_word_t *out, int max_words) {
+                           krc_word_t *out, int max_words,
+                           lyric_line_t *out_lines, int max_lines, int *out_line_count) {
+    if (out_line_count) *out_line_count = 0;
     if (!title || !title[0]) return 0;
 
     char title_norm[MATCH_BUF_LEN], artist_norm[MATCH_BUF_LEN];
@@ -1329,7 +1465,14 @@ static int fetch_kugou_krc(const char *title, const char *artist, double track_l
         if (uncompress((Bytef *)krc_text, &klen, decoded + 4, (uLong)(dlen - 4)) != Z_OK) continue;
         krc_text[klen] = '\0';
         int n = parse_krc_words(krc_text, (size_t)klen, out, max_words);
-        if (n > 0) return n;
+        int nlines = 0;
+        if (out_lines && out_line_count && max_lines > 0) {
+            nlines = parse_krc_lines(krc_text, (size_t)klen, out_lines, max_lines);
+        }
+        if (n > 0 || nlines > 0) {
+            if (out_line_count) *out_line_count = nlines;
+            return n;
+        }
     }
     return 0;
 }
@@ -1549,52 +1692,83 @@ static int fetch_lyrics(const char *title, const char *artist,
         return 0;
     }
 
-    int n_red = try_fetch_lrc_red(title, artist, lines, max_lines, has_timestamps, track_len);
+    lyric_line_t *red = calloc((size_t)max_lines, sizeof(lyric_line_t));
+    if (!red) return 0;
+    int n_red = try_fetch_lrc_red(title, artist, red, max_lines, has_timestamps, track_len);
     int red_has_ts = *has_timestamps;
-    if (n_red > 0 && lyrics_have_word_timing(lines, n_red)) {
-        prepare_line_ends(lines, n_red, track_len);
+    if (n_red > 0) prepare_line_ends(red, n_red, track_len);
+    if (n_red > 0 && lyrics_have_word_timing(red, n_red)) {
+        memcpy(lines, red, (size_t)n_red * sizeof(lyric_line_t));
+        free(red);
         return n_red;
     }
 
-    lyric_line_t *alt = NULL;
-    lyric_line_t *lr_buf = lines;
-    if (n_red > 0) {
-        alt = calloc((size_t)max_lines, sizeof(lyric_line_t));
-        lr_buf = alt ? alt : NULL;
+    int red_ok = n_red > 0 && red_has_ts;
+    krc_word_t *kwords = malloc(MAX_KRC_WORDS * sizeof(krc_word_t));
+    lyric_line_t *kg = calloc((size_t)max_lines, sizeof(lyric_line_t));
+    int nkw = 0;
+    int n_kg = 0;
+    if (kwords && kg) {
+        nkw = fetch_kugou_krc(title, artist, track_len, kwords, MAX_KRC_WORDS,
+                              kg, max_lines, &n_kg);
+    }
+    if (nkw > 0 && red_ok) {
+        memcpy(lines, red, (size_t)n_red * sizeof(lyric_line_t));
+        *has_timestamps = red_has_ts;
+        if (apply_krc_word_timings(lines, n_red, kwords, nkw) > 0 &&
+            lyrics_have_word_timing(lines, n_red)) {
+            free(kwords);
+            free(kg);
+            free(red);
+            return n_red;
+        }
+    } else if (nkw > 0 && n_kg > 0) {
+        memcpy(lines, kg, (size_t)n_kg * sizeof(lyric_line_t));
+        *has_timestamps = 1;
+        prepare_line_ends(lines, n_kg, track_len);
+        free(kwords);
+        free(kg);
+        free(red);
+        return n_kg;
     }
 
+    lyric_line_t *lr = calloc((size_t)max_lines, sizeof(lyric_line_t));
     int n_lr = 0;
     int lr_has_ts = 0;
-    if (lr_buf) {
-        n_lr = fetch_lrclib_lyrics(title, artist, lr_buf, max_lines, &lr_has_ts);
+    if (lr) {
+        n_lr = fetch_lrclib_lyrics(title, artist, lr, max_lines, &lr_has_ts);
+    }
+    if (n_lr > 0 && lyrics_have_word_timing(lr, n_lr)) {
+        memcpy(lines, lr, (size_t)n_lr * sizeof(lyric_line_t));
+        *has_timestamps = lr_has_ts;
+        prepare_line_ends(lines, n_lr, track_len);
+        free(kwords);
+        free(kg);
+        free(lr);
+        free(red);
+        return n_lr;
     }
 
     int n = 0;
-    if (n_lr > 0 && (n_red == 0 || lyrics_have_word_timing(lr_buf, n_lr))) {
-        if (lr_buf != lines) {
-            memcpy(lines, lr_buf, (size_t)n_lr * sizeof(lyric_line_t));
-        }
-        n = n_lr;
-        *has_timestamps = lr_has_ts;
-    } else if (n_red > 0) {
-        n = n_red;
+    if (n_red > 0) {
+        memcpy(lines, red, (size_t)n_red * sizeof(lyric_line_t));
         *has_timestamps = red_has_ts;
+        n = n_red;
+    } else if (n_lr > 0) {
+        memcpy(lines, lr, (size_t)n_lr * sizeof(lyric_line_t));
+        *has_timestamps = lr_has_ts;
+        prepare_line_ends(lines, n_lr, track_len);
+        n = n_lr;
+    } else if (n_kg > 0) {
+        memcpy(lines, kg, (size_t)n_kg * sizeof(lyric_line_t));
+        *has_timestamps = 1;
+        prepare_line_ends(lines, n_kg, track_len);
+        n = n_kg;
     }
-    free(alt);
-    if (n <= 0) return 0;
-
-    prepare_line_ends(lines, n, track_len);
-
-    if (!lyrics_have_word_timing(lines, n)) {
-        krc_word_t *kwords = malloc(MAX_KRC_WORDS * sizeof(krc_word_t));
-        if (kwords) {
-            int nkw = fetch_kugou_krc(title, artist, track_len, kwords, MAX_KRC_WORDS);
-            if (nkw > 0) {
-                apply_krc_word_timings(lines, n, kwords, nkw);
-            }
-            free(kwords);
-        }
-    }
+    free(kwords);
+    free(kg);
+    free(lr);
+    free(red);
     return n;
 }
 
@@ -1646,13 +1820,11 @@ static int utf8_is_cont(unsigned char c) {
     return (c & 0xC0) == 0x80;
 }
 
-static size_t clamp_utf8_bytes(const char *s, int max_bytes) {
-    size_t len = strlen(s);
-    if (max_bytes < 0) return 0;
-    if (len <= (size_t)max_bytes) return len;
-    size_t cut = (size_t)max_bytes;
-    while (cut > 0 && utf8_is_cont((unsigned char)s[cut])) cut--;
-    return cut;
+static size_t utf8_next_cp(const char *s, size_t n, size_t i) {
+    if (i >= n) return n;
+    i++;
+    while (i < n && utf8_is_cont((unsigned char)s[i])) i++;
+    return i;
 }
 
 static int utf8_count_cp(const char *s, size_t n) {
@@ -1675,18 +1847,119 @@ static size_t utf8_offset_for_cp(const char *s, size_t n, int cps) {
     return i;
 }
 
-static void render_lyric_row(const lyric_line_t *ll, int active_line,
-                             double pos_sec, int col, int row, int width) {
+#define MAX_LYRIC_SEGS 8192
+
+typedef struct {
+    int line;
+    size_t start;
+    size_t end;
+} lyric_seg_t;
+
+static int append_line_segments(const lyric_line_t *ll, int line_index, int width,
+                                lyric_seg_t *out, int count, int max) {
+    if (!ll || width < 1) return count;
+    size_t n = strlen(ll->text);
+    size_t pos = 0;
+    while (pos < n && count < max) {
+        size_t start = pos;
+        size_t i = pos;
+        size_t last_space = 0;
+        int have_space = 0;
+        int cps = 0;
+        while (i < n && cps < width) {
+            size_t cp = i;
+            i = utf8_next_cp(ll->text, n, i);
+            cps++;
+            if (ll->text[cp] == ' ' || ll->text[cp] == '\t') {
+                last_space = cp;
+                have_space = 1;
+            }
+        }
+        size_t end = i;
+        if (i < n) {
+            if (have_space && last_space > start) {
+                end = last_space;
+                pos = last_space + 1;
+            } else {
+                pos = i;
+            }
+        } else {
+            pos = n;
+        }
+        while (end > start && (ll->text[end - 1] == ' ' || ll->text[end - 1] == '\t')) end--;
+        if (end > start) {
+            out[count].line = line_index;
+            out[count].start = start;
+            out[count].end = end;
+            count++;
+        }
+        if (pos <= start) break;
+    }
+    return count;
+}
+
+static void word_text_spans(const lyric_line_t *ll, size_t *ws, size_t *we) {
+    size_t n = strlen(ll->text);
+    size_t cursor = 0;
+    for (int w = 0; w < ll->word_count; w++) {
+        const char *wt = ll->words[w].text;
+        size_t wl = strlen(wt);
+        const char *found = (wl > 0 && cursor <= n) ? strstr(ll->text + cursor, wt) : NULL;
+        if (found) {
+            size_t off = (size_t)(found - ll->text);
+            ws[w] = off;
+            we[w] = off + wl;
+            cursor = off + wl;
+        } else {
+            ws[w] = cursor;
+            we[w] = cursor + wl;
+            if (we[w] > n) we[w] = n;
+            cursor = we[w];
+        }
+    }
+}
+
+static int word_style_at(const lyric_line_t *ll, int cur_w, double pos_sec,
+                         const size_t *ws, const size_t *we, size_t pos) {
+    int w = -1;
+    for (int k = 0; k < ll->word_count; k++) {
+        if (pos >= ws[k] && pos < we[k]) {
+            w = k;
+            break;
+        }
+    }
+    if (w < 0) {
+        for (int k = 0; k < ll->word_count; k++) {
+            if (we[k] <= pos) w = k;
+            else break;
+        }
+        if (w < 0) w = 0;
+    }
+    if (w == cur_w) return 2;
+    if (ll->words[w].start_sec >= 0.0 && ll->words[w].start_sec <= pos_sec) return 1;
+    return 0;
+}
+
+static void render_lyric_segment(const lyric_line_t *ll, int active_line,
+                                 double pos_sec, int col, int row, int width,
+                                 size_t seg_start, size_t seg_end) {
     printf("\x1b[%d;%dH%*s", row, col, width, "");
     if (!ll || width <= 0) return;
-    size_t show_len = clamp_utf8_bytes(ll->text, width);
+    size_t n = strlen(ll->text);
+    if (seg_start > n) seg_start = n;
+    if (seg_end > n) seg_end = n;
+    if (seg_end <= seg_start) return;
+    const char *text = ll->text;
 
     if (!active_line) {
-        printf("\x1b[%d;%dH\x1b[2m%.*s\x1b[0m", row, col, (int)show_len, ll->text);
+        printf("\x1b[%d;%dH\x1b[2m%.*s\x1b[0m", row, col,
+               (int)(seg_end - seg_start), text + seg_start);
         return;
     }
 
-    if (ll->word_count > 0 && has_distinct_word_times(ll)) {
+    if (ll->word_count > 1 && has_distinct_word_times(ll)) {
+        size_t ws[MAX_WORDS_PER_LINE], we[MAX_WORDS_PER_LINE];
+        word_text_spans(ll, ws, we);
         int cur_w = -1;
         for (int w = 0; w < ll->word_count; w++) {
             if (ll->words[w].start_sec >= 0.0 && ll->words[w].start_sec <= pos_sec) {
@@ -1694,45 +1967,36 @@ static void render_lyric_row(const lyric_line_t *ll, int active_line,
             }
         }
         printf("\x1b[%d;%dH", row, col);
-        int used = 0;
-        for (int w = 0; w < ll->word_count && used < width; w++) {
-            if (w > 0 && ll->words[w].space_before) {
-                if (used + 1 > width) break;
-                fputc(' ', stdout);
-                used++;
+        int cur_style = -1;
+        for (size_t i = seg_start; i < seg_end; ) {
+            size_t j = utf8_next_cp(text, seg_end, i);
+            int st = word_style_at(ll, cur_w, pos_sec, ws, we, i);
+            if (st != cur_style) {
+                fputs(st == 2 ? "\x1b[1;4m" : st == 1 ? "\x1b[1m" : "\x1b[2m", stdout);
+                cur_style = st;
             }
-            const char *wt = ll->words[w].text;
-            int avail = width - used;
-            int wlen = (int)clamp_utf8_bytes(wt, avail);
-            if (wlen <= 0) break;
-
-            if (w == cur_w) {
-                printf("\x1b[1;4m%.*s\x1b[0m", wlen, wt);
-            } else if (ll->words[w].start_sec >= 0.0 && ll->words[w].start_sec <= pos_sec) {
-                printf("\x1b[1m%.*s\x1b[0m", wlen, wt);
-            } else {
-                printf("\x1b[2m%.*s\x1b[0m", wlen, wt);
-            }
-            used += wlen;
+            fwrite(text + i, 1, j - i, stdout);
+            i = j;
         }
-        fputs("\x1b[0m", stdout);
+        if (cur_style >= 0) fputs("\x1b[0m", stdout);
     } else if (ll->time_sec >= 0.0 && ll->end_sec > ll->time_sec) {
         double frac = (pos_sec - ll->time_sec) / (ll->end_sec - ll->time_sec);
         if (frac < 0.0) frac = 0.0;
         if (frac > 1.0) frac = 1.0;
-        size_t cut = 0;
-        if (frac >= 1.0) {
-            cut = show_len;
-        } else {
-            int total_cp = utf8_count_cp(ll->text, show_len);
-            int cut_cp = (int)(frac * (double)total_cp);
-            cut = utf8_offset_for_cp(ll->text, show_len, cut_cp);
-        }
+        int total_cp = utf8_count_cp(text, n);
+        int cut_cp = (int)(frac * (double)total_cp);
+        size_t cut = utf8_offset_for_cp(text, n, cut_cp);
+        size_t bold_end = cut < seg_start ? seg_start : (cut > seg_end ? seg_end : cut);
         printf("\x1b[%d;%dH", row, col);
-        if (cut > 0) printf("\x1b[1m%.*s\x1b[0m", (int)cut, ll->text);
-        if (cut < show_len) printf("\x1b[2m%.*s\x1b[0m", (int)(show_len - cut), ll->text + cut);
+        if (bold_end > seg_start) {
+            printf("\x1b[1m%.*s\x1b[0m", (int)(bold_end - seg_start), text + seg_start);
+        }
+        if (seg_end > bold_end) {
+            printf("\x1b[2m%.*s\x1b[0m", (int)(seg_end - bold_end), text + bold_end);
+        }
     } else {
-        printf("\x1b[%d;%dH\x1b[1m%.*s\x1b[0m", row, col, (int)show_len, ll->text);
+        printf("\x1b[%d;%dH\x1b[1m%.*s\x1b[0m", row, col,
+               (int)(seg_end - seg_start), text + seg_start);
     }
 }
 
@@ -2116,14 +2380,28 @@ int main(int argc, char **argv) {
             }
             int avail_l_rows = term_rows - 5;
             if (avail_l_rows < 1) avail_l_rows = 1;
-            int start_l = line_idx - avail_l_rows / 3;
-            if (start_l < 0) start_l = 0;
+
+            static lyric_seg_t segs[MAX_LYRIC_SEGS];
+            int nsegs = 0;
+            for (int i = 0; i < lyric_count && nsegs < MAX_LYRIC_SEGS; i++) {
+                nsegs = append_line_segments(&lyric_lines[i], i, lyric_w, segs, nsegs, MAX_LYRIC_SEGS);
+            }
+            int active_seg = 0;
+            for (int i = 0; i < nsegs; i++) {
+                if (segs[i].line == line_idx) {
+                    active_seg = i;
+                    break;
+                }
+            }
+            int start_seg = active_seg - avail_l_rows / 3;
+            if (start_seg < 0) start_seg = 0;
 
             for (int r = 0; r < avail_l_rows; r++) {
-                int idx = start_l + r;
-                if (idx < lyric_count && lyric_w > 0) {
-                    render_lyric_row(&lyric_lines[idx], idx == line_idx, pos_sec,
-                                     lyric_start_col, 4 + r, lyric_w);
+                int idx = start_seg + r;
+                if (idx < nsegs && lyric_w > 0) {
+                    render_lyric_segment(&lyric_lines[segs[idx].line], segs[idx].line == line_idx,
+                                         pos_sec, lyric_start_col, 4 + r, lyric_w,
+                                         segs[idx].start, segs[idx].end);
                 } else if (lyric_w > 0) {
                     printf("\x1b[%d;%dH%*s", 4 + r, lyric_start_col, lyric_w, "");
                 }
